@@ -1,8 +1,14 @@
+import bcrypt from 'bcryptjs';
 import Exam from '../models/Exam.js';
+
+const SALT_ROUNDS = 10;
+const MIN_PASSCODE_LENGTH = 4;
 
 export const getExams = async (_req, res) => {
   try {
-    const exams = await Exam.find().sort({ createdAt: -1 });
+    // passcodeHash is select:false, so ask for it only to work out hasPasscode.
+    // toClientExam strips it again before anything leaves the server.
+    const exams = await Exam.find().select('+passcodeHash').sort({ createdAt: -1 });
     return res.json(exams.map(toClientExam));
   } catch (err) {
     console.error('getExams error:', err);
@@ -12,7 +18,7 @@ export const getExams = async (_req, res) => {
 
 export const getExamById = async (req, res) => {
   try {
-    const exam = await Exam.findById(req.params.id);
+    const exam = await Exam.findById(req.params.id).select('+passcodeHash');
     if (!exam) return res.status(404).json({ message: 'Exam not found.' });
     return res.json(toClientExam(exam));
   } catch (err) {
@@ -23,12 +29,19 @@ export const getExamById = async (req, res) => {
 
 export const createExam = async (req, res) => {
   try {
-    const { title, startDate, endDate, durationMinutes, questions } = req.body;
+    const { title, startDate, endDate, durationMinutes, questions, passcode } = req.body;
     const validation = validateExamPayload({ title, startDate, endDate, durationMinutes, questions });
     if (validation) return res.status(400).json({ message: validation });
 
-    const exam = await Exam.create({ title: title.trim(), startDate, endDate, durationMinutes, questions });
-    return res.status(201).json(toClientExam(exam));
+    // A new exam must have a passcode, otherwise nobody could log in for it.
+    if (!passcode?.trim() || passcode.trim().length < MIN_PASSCODE_LENGTH) {
+      return res.status(400).json({ message: `Please set an exam passcode (at least ${MIN_PASSCODE_LENGTH} characters).` });
+    }
+
+    const passcodeHash = await bcrypt.hash(passcode.trim(), SALT_ROUNDS);
+    const exam = await Exam.create({ title: title.trim(), startDate, endDate, durationMinutes, questions, passcodeHash });
+    const saved = await Exam.findById(exam._id).select('+passcodeHash');
+    return res.status(201).json(toClientExam(saved));
   } catch (err) {
     console.error('createExam error:', err);
     return res.status(500).json({ message: 'Server error creating exam.' });
@@ -37,15 +50,21 @@ export const createExam = async (req, res) => {
 
 export const updateExam = async (req, res) => {
   try {
-    const { title, startDate, endDate, durationMinutes, questions } = req.body;
+    const { title, startDate, endDate, durationMinutes, questions, passcode } = req.body;
     const validation = validateExamPayload({ title, startDate, endDate, durationMinutes, questions });
     if (validation) return res.status(400).json({ message: validation });
 
-    const exam = await Exam.findByIdAndUpdate(
-      req.params.id,
-      { title: title.trim(), startDate, endDate, durationMinutes, questions },
-      { new: true, runValidators: true }
-    );
+    const changes = { title: title.trim(), startDate, endDate, durationMinutes, questions };
+
+    // Leaving the passcode box empty while editing keeps the current passcode.
+    if (passcode?.trim()) {
+      if (passcode.trim().length < MIN_PASSCODE_LENGTH) {
+        return res.status(400).json({ message: `Passcode must be at least ${MIN_PASSCODE_LENGTH} characters.` });
+      }
+      changes.passcodeHash = await bcrypt.hash(passcode.trim(), SALT_ROUNDS);
+    }
+
+    const exam = await Exam.findByIdAndUpdate(req.params.id, changes, { new: true, runValidators: true }).select('+passcodeHash');
     if (!exam) return res.status(404).json({ message: 'Exam not found.' });
     return res.json(toClientExam(exam));
   } catch (err) {
@@ -97,8 +116,10 @@ function validateExamPayload({ title, startDate, endDate, durationMinutes, quest
   return null;
 }
 
-// Reshapes a Mongoose exam doc into the `_id`-as-string shape the frontend expects.
+// Reshapes a Mongoose exam doc into the `_id`-as-string shape the frontend
+// expects. The passcode hash never leaves the server; the admin panel only
+// gets a hasPasscode flag.
 function toClientExam(exam) {
-  const obj = exam.toObject();
-  return { ...obj, _id: obj._id.toString() };
+  const { passcodeHash, ...obj } = exam.toObject();
+  return { ...obj, _id: obj._id.toString(), hasPasscode: !!passcodeHash };
 }
