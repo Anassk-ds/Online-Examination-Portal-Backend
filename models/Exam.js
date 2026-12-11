@@ -40,6 +40,10 @@ const examSchema = new mongoose.Schema(
     // starts at any point inside that window still gets exactly this many
     // minutes on their own timer.
     durationMinutes: { type: Number, required: true, default: 60, min: 1 },
+    // Shared passcode students type at login while this exam is still open.
+    // Stored hashed and hidden from normal queries, so it can never leak
+    // through the exams API - the admin just sets a new one to change it.
+    passcodeHash: { type: String, default: '', select: false },
     questions: { type: [questionSchema], default: [] }
   },
   { timestamps: true }
