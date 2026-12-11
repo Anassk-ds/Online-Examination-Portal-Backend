@@ -5,7 +5,7 @@ import Result from '../models/Result.js';
 export const getPendingStudents = async (_req, res) => {
   try {
     const pending = await User.find({ role: 'student', isApproved: false }).select('-password');
-    return res.json(pending.map((u) => ({ id: u._id, name: u.name, email: u.email })));
+    return res.json(pending.map((u) => ({ id: u._id, name: u.name, email: u.email, rollNumber: u.rollNumber, branch: u.branch, batch: u.batch })));
   } catch (err) {
     console.error('getPendingStudents error:', err);
     return res.status(500).json({ message: 'Server error fetching pending students.' });
@@ -27,7 +27,7 @@ export const getAllStudents = async (_req, res) => {
   try {
     const students = await User.find({ role: 'student' }).select('-password').sort({ name: 1 });
     return res.json(
-      students.map((u) => ({ id: u._id, name: u.name, email: u.email, isApproved: u.isApproved, createdAt: u.createdAt }))
+      students.map((u) => ({ id: u._id, name: u.name, email: u.email, rollNumber: u.rollNumber, branch: u.branch, batch: u.batch, isApproved: u.isApproved, createdAt: u.createdAt }))
     );
   } catch (err) {
     console.error('getAllStudents error:', err);
