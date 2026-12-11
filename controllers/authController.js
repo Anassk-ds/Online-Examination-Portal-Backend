@@ -1,6 +1,7 @@
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import User from '../models/User.js';
+import Exam from '../models/Exam.js';
 import { sendResetPasswordCodeEmail } from '../utils/sendEmail.js';
 
 const SALT_ROUNDS = 10;
@@ -8,21 +9,35 @@ const RESET_CODE_TTL_MS = 10 * 60 * 1000; // 10 minutes — short-lived since it
 const RESET_CODE_TTL_MINUTES = 10;
 const MAX_RESET_ATTEMPTS = 5; // after this many wrong codes, the user must request a new one
 
+// The exam passcode is shared by every student, so it must not be guessable by
+// brute force. After MAX_LOGIN_FAILS wrong passcodes for one email, that email
+// is locked out for LOCKOUT_MS. Kept in memory - resets when the server restarts,
+// which is fine for a short exam window.
+const MAX_LOGIN_FAILS = 5;
+const LOCKOUT_MS = 5 * 60 * 1000;
+const loginFailures = new Map(); // email -> { count, lockedUntil }
+
 export const register = async (req, res) => {
   try {
-    const { name, email, password, role, masterCode } = req.body;
+    const { name, email, password, role, masterCode, rollNumber, branch, batch } = req.body;
 
-    if (!name?.trim() || !email?.trim() || !password?.trim() || !role) {
+    if (!name?.trim() || !email?.trim() || !role) {
       return res.status(400).json({ message: 'Please fill in all fields.' });
     }
     if (!['student', 'admin'].includes(role)) {
       return res.status(400).json({ message: 'Invalid role.' });
     }
+
     if (role === 'admin') {
+      if (!password?.trim()) {
+        return res.status(400).json({ message: 'Please fill in all fields.' });
+      }
       const expected = process.env.ADMIN_SECRET_CODE || '';
       if (!masterCode || masterCode !== expected) {
         return res.status(403).json({ message: 'Invalid Master Admin verification code.' });
       }
+    } else if (!rollNumber?.trim() || !branch?.trim() || !batch?.trim()) {
+      return res.status(400).json({ message: 'Please enter your roll number, branch and batch.' });
     }
 
     const existing = await User.findOne({ email: email.toLowerCase().trim() });
@@ -30,14 +45,20 @@ export const register = async (req, res) => {
       return res.status(409).json({ message: 'An account with this email already exists.' });
     }
 
-    const hashed = await bcrypt.hash(password, SALT_ROUNDS);
-    const user = await User.create({
+    const userData = {
       name: name.trim(),
       email: email.toLowerCase().trim(),
-      password: hashed,
       role,
       isApproved: role === 'admin' // students need admin approval; admins are auto-approved
-    });
+    };
+    if (role === 'admin') {
+      userData.password = await bcrypt.hash(password, SALT_ROUNDS);
+    } else {
+      userData.rollNumber = rollNumber.trim();
+      userData.branch = branch.trim();
+      userData.batch = batch.trim();
+    }
+    const user = await User.create(userData);
 
     const message =
       role === 'student'
@@ -62,7 +83,9 @@ export const login = async (req, res) => {
     }
 
     const user = await User.findOne({ email: email.toLowerCase().trim() });
-    if (!user) {
+    // Students have no password any more (they use the exam passcode), so
+    // there's nothing to compare against for them here.
+    if (!user || !user.password) {
       return res.status(401).json({ message: 'Invalid email or password.' });
     }
 
@@ -88,6 +111,59 @@ export const login = async (req, res) => {
     return res.status(500).json({ message: 'Server error during login.' });
   }
 };
+
+// Students sign in with their registered email plus the shared exam passcode.
+// The passcode counts as valid while at least one exam that uses it has not
+// ended yet. Everything is checked here on the server, never in the browser.
+export const studentLogin = async (req, res) => {
+  try {
+    const { email, passcode } = req.body;
+    if (!email?.trim() || !passcode?.trim()) {
+      return res.status(400).json({ message: 'Please enter your email and the exam passcode.' });
+    }
+
+    const cleanEmail = email.toLowerCase().trim();
+
+    const failure = loginFailures.get(cleanEmail);
+    if (failure?.lockedUntil && failure.lockedUntil > Date.now()) {
+      const minutes = Math.ceil((failure.lockedUntil - Date.now()) / 60000);
+      return res.status(429).json({ message: `Too many wrong attempts. Try again in ${minutes} minute(s).` });
+    }
+
+    const user = await User.findOne({ email: cleanEmail, role: 'student' });
+    const passcodeOk = await matchesOpenExamPasscode(passcode.trim());
+
+    // Same message for "no such student" and "wrong passcode" so the form
+    // can't be used to find out which emails are registered.
+    if (!user || !passcodeOk) {
+      const count = (failure?.count || 0) + 1;
+      loginFailures.set(cleanEmail, count >= MAX_LOGIN_FAILS
+        ? { count: 0, lockedUntil: Date.now() + LOCKOUT_MS }
+        : { count, lockedUntil: 0 });
+      return res.status(401).json({ message: 'Invalid email or passcode.' });
+    }
+
+    if (!user.isApproved) {
+      return res.status(403).json({ message: 'Your account is pending Admin approval.' });
+    }
+
+    loginFailures.delete(cleanEmail);
+    return res.json({
+      user: { id: user._id, name: user.name, email: user.email, role: user.role, isApproved: user.isApproved }
+    });
+  } catch (err) {
+    console.error('studentLogin error:', err);
+    return res.status(500).json({ message: 'Server error during login.' });
+  }
+};
+
+async function matchesOpenExamPasscode(passcode) {
+  const openExams = await Exam.find({ endDate: { $gte: new Date() } }).select('+passcodeHash');
+  for (const exam of openExams) {
+    if (exam.passcodeHash && (await bcrypt.compare(passcode, exam.passcodeHash))) return true;
+  }
+  return false;
+}
 
 // Both students and admins use this — role is used only to give the right
 // error message when someone's account exists but under a different role.
